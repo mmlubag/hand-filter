@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <title>I love you so much</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <video id="video" autoplay muted playsinline></video>
+  <canvas id="view" aria-label="Live camera with hand gesture effects"></canvas>
+
+  <div id="prompt" role="status" aria-live="polite">
+    <p id="message">Allow camera access.</p>
+    <button id="retry" type="button" hidden>Start camera</button>
+  </div>
+  <button id="audio" type="button" hidden>Tap to enable sound</button>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
