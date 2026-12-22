@@ -18,6 +18,9 @@ const actions = {
 };
 
 const tips = [8, 12, 16, 20];
+const drawReleaseRatio = .53;
+const drawReleaseDelay = 145;
+const trackingGrace = 300;
 const modelRoot = 'https://storage.googleapis.com/mediapipe-models/';
 const packageUrl = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21';
 let hands, faces, stream;
@@ -58,23 +61,45 @@ function speak(word) {
 
 // Report one new gesture only after a short hold, and wait for release.
 function pinch(side, points, now) {
-  const s = states.get(side) || { active: null, candidate: null, since: 0 };
+  const s = states.get(side) || { active: null, candidate: null, since: 0, releaseSince: null };
   states.set(side, s);
+  s.lastSeen = now;
+
   const palm = Math.max(12, distance(points[0], points[9]));
   const ratio = f => distance(points[4], points[f]) / palm;
+
   if (s.active !== null) {
-    if (ratio(s.active) < .42) return { finger: s.active, fresh: false };
+    const drawing = actions[side][s.active]?.effect === 'draw';
+    if (drawing) {
+      if (ratio(s.active) < drawReleaseRatio) {
+        s.releaseSince = null;
+        return { finger: s.active, fresh: false };
+      }
+
+      // Wait for a real release; a single noisy frame shouldn't lift the pen.
+      s.releaseSince ??= now;
+      if (now - s.releaseSince < drawReleaseDelay) {
+        return { finger: s.active, fresh: false, paused: true };
+      }
+    } else if (ratio(s.active) < .42) {
+      return { finger: s.active, fresh: false };
+    }
+
     s.active = s.candidate = null;
+    s.releaseSince = null;
   }
+
   const nearest = tips.reduce((a, b) => ratio(a) < ratio(b) ? a : b);
-  if (ratio(nearest) > .27) {
+  const drawing = actions[side][nearest]?.effect === 'draw';
+  if (ratio(nearest) > (drawing ? .32 : .27)) {
     s.candidate = null;
     return {};
   }
+
   if (s.candidate !== nearest) {
     s.candidate = nearest;
     s.since = now;
-  } else if (now - s.since >= 95) {
+  } else if (now - s.since >= (drawing ? 45 : 95)) {
     s.active = nearest;
     return { finger: nearest, fresh: true };
   }
@@ -118,18 +143,25 @@ function segment(a, b) {
 }
 
 function drawAt(p) {
-  if (lastPoint && distance(p,lastPoint) > width*.20) endStroke();
   if (!currentStroke) {
     currentStroke = [p];
     strokes.push(currentStroke);
     segment(p,p);
-  } else {
-    p = { x: .65*p.x+.35*lastPoint.x, y: .65*p.y+.35*lastPoint.y };
-    if (distance(lastPoint,p) > .8) {
-      currentStroke.push(p);
-      segment(lastPoint,p);
-    }
+    lastPoint = p;
+    return;
   }
+
+  // Smooth small jitters without making fast hand movements feel delayed.
+  const d = distance(p,lastPoint);
+  const weight = Math.min(.95,.64+d/80);
+  p = {
+    x: lastPoint.x+(p.x-lastPoint.x)*weight,
+    y: lastPoint.y+(p.y-lastPoint.y)*weight
+  };
+
+  if (distance(lastPoint,p) < .65) return;
+  currentStroke.push(p);
+  segment(lastPoint,p);
   lastPoint = p;
 }
 
@@ -213,21 +245,41 @@ function drawLabel(p, word, color, palm, active) {
 function processHands(result, now) {
   const seen = new Set(), labels = result.handedness || result.handednesses || [];
   let drawing = false;
+
+  // Keep a held pinch alive through short gaps, but not after a long absence.
+  for (const [side,state] of states) {
+    if (now-state.lastSeen > trackingGrace) {
+      if (actions[side][state.active]?.effect==='draw') endStroke();
+      states.delete(side);
+      tracked.delete(side);
+    }
+  }
+
   for (let i=0;i<result.landmarks.length;i++) {
     const detected = labels[i]?.[0]?.categoryName?.toLowerCase();
     if (!detected || !actions[detected]) continue;
     const side = swapped ? (detected==='left'?'right':'left') : detected;
     if (seen.has(side)) continue;
     seen.add(side);
-    let p = result.landmarks[i].map(point);
+
+    const raw = result.landmarks[i].map(point);
+    const {finger,fresh,paused} = pinch(side,raw,now);
     const old = tracked.get(side);
-    if (old) p=p.map((q,j)=>({x:.65*q.x+.35*old.points[j].x,y:.65*q.y+.35*old.points[j].y}));
-    const {finger,fresh} = pinch(side,p,now);
+    const p = old
+      ? raw.map((q,j)=>({x:.65*q.x+.35*old.points[j].x,y:.65*q.y+.35*old.points[j].y}))
+      : raw;
+
     tracked.set(side,{points:p,finger});
     const action = actions[side][finger];
+
     if (action?.effect==='draw') {
-      drawing=true; drawAt(p[finger]);
+      drawing = true;
+      if (!paused) {
+        // Use the center of the pinch, not the shaky tip of one finger.
+        drawAt({x:(raw[4].x+raw[finger].x)/2,y:(raw[4].y+raw[finger].y)/2});
+      }
     }
+
     if (fresh && action) {
       if (action.word) speak(action.word);
       const source = {x:(p[4].x+p[finger].x)/2,y:(p[4].y+p[finger].y)/2};
@@ -235,10 +287,16 @@ function processHands(result, now) {
       if (action.effect==='fireworks') fire(source,now);
     }
   }
-  if (!drawing) endStroke();
+
   for (const side of tracked.keys()) {
-    if (!seen.has(side)) {tracked.delete(side);states.delete(side);}
+    if (!seen.has(side)) tracked.delete(side);
   }
+
+  const left = states.get('left');
+  if (!seen.has('left') && left?.active===16 && now-left.lastSeen<=trackingGrace) {
+    drawing = true;
+  }
+  if (!drawing) endStroke();
 }
 
 function render(now) {
@@ -249,7 +307,9 @@ function render(now) {
       lastStamp=Math.max(lastStamp+1,now);
       try {
         processHands(hands.detectForVideo(video,lastStamp),now);
-        if (faces && now-lastFaceTime>100) {
+        // Face tracking is only needed for the blue heart animation.
+        if (!hearts.length) face = null;
+        if (faces && hearts.length && now-lastFaceTime>180) {
           lastFaceTime=now;
           try {
             const result=faces.detectForVideo(video,lastStamp);
@@ -275,7 +335,7 @@ function render(now) {
     for (const [side,{points:p,finger}] of tracked) {
       const drawing=actions[side][finger]?.effect==='draw';
       if (drawing) {
-        ctx.save();ctx.strokeStyle='#b6eaff';ctx.lineWidth=2;ctx.beginPath();ctx.arc(p[finger].x,p[finger].y,7,0,Math.PI*2);ctx.stroke();ctx.restore();
+        ctx.save();ctx.strokeStyle='#b6eaff';ctx.lineWidth=2;ctx.beginPath();ctx.arc(lastPoint?.x ?? (p[4].x+p[finger].x)/2,lastPoint?.y ?? (p[4].y+p[finger].y)/2,7,0,Math.PI*2);ctx.stroke();ctx.restore();
         continue;
       }
       const palm=distance(p[0],p[9]);
@@ -341,7 +401,7 @@ async function startCamera() {
     }
 
     stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'user', width: {ideal: 960}, height: {ideal: 720} },
+      video: { facingMode: 'user', width: {ideal: 960}, height: {ideal: 720}, frameRate: {ideal: 30} },
       audio: false
     });
 
@@ -385,7 +445,8 @@ $('audio').addEventListener('click', unlockAudio);
 document.addEventListener('keydown', event => {
   if (event.repeat) return;
   const key = event.key.toLowerCase();
-  if (key === 'c') {
+  if (key === 'c' || key === ' ') {
+    event.preventDefault();
     strokes = [];
     endStroke();
     redrawInk();
